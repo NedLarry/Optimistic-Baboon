@@ -1,0 +1,202 @@
+@host = http://localhost:5139
+# Development admin key, from .env.example.
+@admin = dev-admin-key-not-for-production-0123456789
+# Paste the testSecretKey from "Create a merchant" here.
+@sk = sk_test_paste-your-key-here
+
+GET {{host}}/api/health/ready
+
+###
+
+# 1. Create a merchant. The keys in the response are shown only once.
+POST {{host}}/api/admin/merchants
+Authorization: Bearer {{admin}}
+Content-Type: application/json
+
+{ "name": "Ada's Shop", "email": "owner@adas.example" }
+
+###
+
+# 2. Create a payment. Retrying with the same Idempotency-Key and body returns the
+# original (Idempotent-Replayed: true). Open checkoutUrl in a browser to pay; in test
+# mode the page lists test cards (4242 4242 4242 4242 succeeds).
+POST {{host}}/api/payments
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+Idempotency-Key: 3f6c2a4e-8d1b-4c7a-9e2f-1a5b6c7d8e9f
+
+{
+  "amount": 150000,
+  "currency": "NGN",
+  "reference": "order-1001",
+  "description": "Order #1001",
+  "customerEmail": "customer@example.com",
+  "callbackUrl": "https://example.com/orders/1001/return",
+  "metadata": { "orderId": "1001" }
+}
+
+###
+
+# 3. Verify before fulfilling the order: only "Succeeded" means you were paid.
+GET {{host}}/api/payments/verify/order-1001
+Authorization: Bearer {{sk}}
+
+###
+
+GET {{host}}/api/balance
+Authorization: Bearer {{sk}}
+
+###
+
+GET {{host}}/api/balance/history
+Authorization: Bearer {{sk}}
+
+###
+
+# 4. Refund part of a payment (omit amount to refund everything refundable).
+POST {{host}}/api/refunds
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+Idempotency-Key: 9a1d0b52-61f7-4c0e-8f53-0c1a2b3c4d5e
+
+{ "paymentId": "{{paymentId}}", "amount": 50000, "reason": "Item out of stock" }
+
+###
+
+# 5. Receive webhooks. The response's secret is shown only on creation.
+PUT {{host}}/api/webhooks/endpoint
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+
+{ "url": "https://example.com/webhooks/instantly" }
+
+###
+
+GET {{host}}/api/events
+Authorization: Bearer {{sk}}
+
+###
+
+# 6. Give a customer their own account number to pay into by bank transfer.
+POST {{host}}/api/virtual-accounts
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+
+{ "accountReference": "user-1001", "customerName": "Ada Obi", "customerEmail": "ada@example.com" }
+
+###
+
+# Test mode: pretend Ada sent NGN 5,000 to her account. Reusing the sessionId credits nothing.
+POST {{host}}/api/virtual-accounts/{{virtualAccountId}}/simulate-credit
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+
+{ "amount": 500000, "senderName": "ADA OBI", "narration": "wallet top-up", "sessionId": "000015261115120000000000000001" }
+
+###
+
+# 7. Pay out. Look the account up, save it as a recipient, then transfer from the
+# available balance (funds become available after the settlement delay).
+GET {{host}}/api/banks/resolve?bankCode=058&accountNumber=0123456789
+Authorization: Bearer {{sk}}
+
+###
+
+POST {{host}}/api/transfer-recipients
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+
+{ "bankCode": "058", "accountNumber": "0123456789" }
+
+###
+
+POST {{host}}/api/transfers
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+Idempotency-Key: 5b2e7f10-3c4d-4e5f-8a9b-0c1d2e3f4a5b
+
+{ "recipientId": "{{recipientId}}", "amount": 100000, "reference": "payout-2026-11-15", "reason": "Weekly payout" }
+
+###
+
+# Or straight to bank details; the recipient is saved and reused for you.
+POST {{host}}/api/transfers
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+Idempotency-Key: 6c3f8a21-4d5e-4f60-9b7a-1c2d3e4f5a6b
+
+{ "bankCode": "50211", "accountNumber": "1234567890", "amount": 50000, "reference": "payout-2026-11-15-b" }
+
+###
+
+# 8. Direct debit. Ask a customer to authorize debits from their bank account (up to
+# NGN 25,000 each). The account name comes from the bank; the mandate starts Pending.
+POST {{host}}/api/mandates
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+Idempotency-Key: 7d4a9b32-5e6f-4a71-8c8b-2d3e4f5a6b7c
+
+{
+  "bankCode": "058",
+  "accountNumber": "0123456789",
+  "customerEmail": "ada@example.com",
+  "maxAmount": 2500000,
+  "reference": "gym-sub-1001",
+  "description": "Gym membership",
+  "endsAt": "2027-12-31T23:59:59Z"
+}
+
+###
+
+# Test mode: pretend Ada approved it at her bank (false = she declined). Raises mandate.active.
+POST {{host}}/api/mandates/{{mandateId}}/simulate-authorization
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+
+{ "approved": true }
+
+###
+
+# Debit it whenever a payment is due (202). The worker sends it to her bank within seconds;
+# the outcome arrives as direct_debit.success or direct_debit.failed.
+POST {{host}}/api/direct-debits
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+Idempotency-Key: 8e5bac43-6f70-4b82-9d9c-3e4f5a6b7c8d
+
+{ "mandateId": "{{mandateId}}", "amount": 1500000, "reference": "gym-inv-2026-12", "narration": "Gym Dec 2026" }
+
+###
+
+# Verify before treating the invoice as paid: only "Succeeded" means you were paid.
+GET {{host}}/api/direct-debits/verify/gym-inv-2026-12
+Authorization: Bearer {{sk}}
+
+###
+
+GET {{host}}/api/direct-debits?mandateId={{mandateId}}
+Authorization: Bearer {{sk}}
+
+###
+
+# Stop all further debits.
+POST {{host}}/api/mandates/{{mandateId}}/cancel
+Authorization: Bearer {{sk}}
+Content-Type: application/json
+
+{ "reason": "Membership ended" }
+
+###
+
+# Operator / bank network: the customer cancelled the mandate at their bank.
+POST {{host}}/api/admin/mandate-notifications
+Authorization: Bearer {{admin}}
+Content-Type: application/json
+
+{ "mode": "Test", "mandateCode": "{{mandateCode}}", "event": "Cancelled", "reason": "Cancelled by customer at branch" }
+
+###
+
+# Operator: is the ledger balanced?
+GET {{host}}/api/admin/ledger/reconciliation
+Authorization: Bearer {{admin}}

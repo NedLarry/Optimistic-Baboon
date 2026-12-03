@@ -1,0 +1,32 @@
+# Local development database and Redis. Host port 5434 so PostgreSQL can run alongside the .NET
+# version's database (5433) and any PostgreSQL already on 5432; Redis on 6380 likewise.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: instantly_gateway
+      POSTGRES_USER: instantly
+      POSTGRES_PASSWORD: instantly_dev
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U instantly -d instantly_gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Serves the bank list (seeded from src/banks.json at startup, so nothing here needs to persist).
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:

@@ -1,0 +1,598 @@
+// Instantly's database. Table and column names are snake_case (the same schema the .NET
+// version used); the generated client is camelCase.
+//
+// Prisma cannot express everything this schema relies on, so the migration SQL adds it by
+// hand: CHECK constraints (non-negative merchant balances, refund funding, ...), partial
+// indexes (the work queues), and NULLS NOT DISTINCT on the ledger account key. When you
+// generate a new migration, review it: Prisma may propose dropping or recreating those
+// indexes as plain ones. Keep the hand-written versions.
+
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  moduleFormat           = "esm"
+  importFileExtension    = "js"
+  generatedFileExtension = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Mode {
+  Test
+  Live
+
+  @@map("mode")
+}
+
+enum ApiKeyKind {
+  Secret
+  Public
+
+  @@map("api_key_kind")
+}
+
+enum PaymentStatus {
+  Pending
+  Processing
+  Succeeded
+  Failed
+  Abandoned
+  Expired
+
+  @@map("payment_status")
+}
+
+enum RefundStatus {
+  Pending
+  Processed
+  Failed
+
+  @@map("refund_status")
+}
+
+enum TransferStatus {
+  Pending
+  Processing
+  Succeeded
+  Failed
+
+  @@map("transfer_status")
+}
+
+enum VirtualAccountStatus {
+  Active
+  Deactivated
+
+  @@map("virtual_account_status")
+}
+
+enum MandateStatus {
+  Pending
+  Active
+  Rejected
+  Expired
+  Cancelled
+
+  @@map("mandate_status")
+}
+
+enum DirectDebitStatus {
+  Pending
+  Processing
+  Succeeded
+  Failed
+
+  @@map("direct_debit_status")
+}
+
+enum DeliveryStatus {
+  Pending
+  Succeeded
+  Failed
+
+  @@map("delivery_status")
+}
+
+enum LedgerAccountType {
+  MerchantPending
+  MerchantAvailable
+  ProcessorClearing
+  PlatformFees
+  RefundsInTransit
+  PayoutsInTransit
+
+  @@map("ledger_account_type")
+}
+
+enum LedgerEntryKind {
+  Charge
+  Settlement
+  Refund
+  RefundCompleted
+  RefundReversed
+  VirtualAccountCredit
+  DirectDebit
+  Payout
+  PayoutCompleted
+  PayoutReversed
+
+  @@map("ledger_entry_kind")
+}
+
+model Merchant {
+  id          String   @id @db.Uuid
+  name        String   @db.VarChar(200)
+  email       String   @db.VarChar(320)
+  liveEnabled Boolean  @map("live_enabled")
+  createdAt   DateTime @map("created_at") @db.Timestamptz(6)
+
+  apiKeys               ApiKey[]
+  payments              Payment[]
+  refunds               Refund[]
+  ledgerAccounts        LedgerAccount[]
+  settlements           Settlement[]
+  transferRecipients    TransferRecipient[]
+  transfers             Transfer[]
+  virtualAccounts       VirtualAccount[]
+  virtualAccountCredits VirtualAccountCredit[]
+  mandates              Mandate[]
+  directDebits          DirectDebit[]
+  webhookEndpoints      WebhookEndpoint[]
+  webhookEvents         WebhookEvent[]
+
+  @@map("merchants")
+}
+
+/// Only a SHA-256 hash of each key is stored; the plaintext is shown once.
+model ApiKey {
+  id         String     @id @db.Uuid
+  merchantId String     @map("merchant_id") @db.Uuid
+  mode       Mode
+  kind       ApiKeyKind
+  keyHash    String     @unique @map("key_hash") @db.Char(64)
+  last4      String     @db.VarChar(4)
+  createdAt  DateTime   @map("created_at") @db.Timestamptz(6)
+  revokedAt  DateTime?  @map("revoked_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+
+  @@index([merchantId, mode, kind])
+  @@map("api_keys")
+}
+
+model Payment {
+  id                 String        @id @db.Uuid
+  merchantId         String        @map("merchant_id") @db.Uuid
+  mode               Mode
+  idempotencyKey     String        @map("idempotency_key") @db.VarChar(255)
+  requestHash        String        @map("request_hash") @db.Char(64)
+  amount             BigInt
+  currency           String        @db.Char(3)
+  reference          String        @db.VarChar(100)
+  description        String?       @db.VarChar(500)
+  customerEmail      String        @map("customer_email") @db.VarChar(320)
+  callbackUrl        String?       @map("callback_url") @db.VarChar(2048)
+  metadata           Json?
+  status             PaymentStatus
+  checkoutToken      String        @unique @map("checkout_token") @db.VarChar(43)
+  channel            String?       @db.VarChar(32)
+  cardBrand          String?       @map("card_brand") @db.VarChar(32)
+  cardLast4          String?       @map("card_last4") @db.Char(4)
+  processorReference String?       @map("processor_reference") @db.VarChar(100)
+  expiresAt          DateTime      @map("expires_at") @db.Timestamptz(6)
+  paidAt             DateTime?     @map("paid_at") @db.Timestamptz(6)
+  fee                BigInt?
+  amountRefunded     BigInt        @map("amount_refunded")
+  settlementId       String?       @map("settlement_id") @db.Uuid
+  failureCode        String?       @map("failure_code") @db.VarChar(64)
+  failureMessage     String?       @map("failure_message") @db.VarChar(500)
+  createdAt          DateTime      @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime      @map("updated_at") @db.Timestamptz(6)
+
+  merchant   Merchant    @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  settlement Settlement? @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+  refunds    Refund[]
+
+  // At most one payment per idempotency key, and per reference, within a merchant's mode.
+  @@unique([merchantId, mode, idempotencyKey], map: "ux_payments_merchant_mode_idempotency_key")
+  @@unique([merchantId, mode, reference], map: "ux_payments_merchant_mode_reference")
+  // Serves both the expiry sweep (status = Pending, expires_at <= now) and status filters.
+  @@index([status, expiresAt])
+  @@index([merchantId, mode, createdAt])
+  // Partial in the migration: WHERE status = 'Succeeded' AND settlement_id IS NULL.
+  @@index([merchantId, mode, currency, paidAt], map: "ix_payments_unsettled")
+  @@index([settlementId])
+  @@map("payments")
+}
+
+model Refund {
+  id                 String       @id @db.Uuid
+  merchantId         String       @map("merchant_id") @db.Uuid
+  mode               Mode
+  paymentId          String       @map("payment_id") @db.Uuid
+  amount             BigInt
+  currency           String       @db.Char(3)
+  reason             String?      @db.VarChar(500)
+  status             RefundStatus
+  idempotencyKey     String       @map("idempotency_key") @db.VarChar(255)
+  requestHash        String       @map("request_hash") @db.Char(64)
+  fromPending        BigInt       @map("from_pending")
+  fromAvailable      BigInt       @map("from_available")
+  processorReference String?      @map("processor_reference") @db.VarChar(100)
+  failureReason      String?      @map("failure_reason") @db.VarChar(500)
+  createdAt          DateTime     @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime     @map("updated_at") @db.Timestamptz(6)
+  completedAt        DateTime?    @map("completed_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  payment  Payment  @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@unique([merchantId, mode, idempotencyKey], map: "ux_refunds_merchant_mode_idempotency_key")
+  @@index([paymentId])
+  // Partial in the migration: WHERE status = 'Pending'.
+  @@index([createdAt], map: "ix_refunds_pending")
+  @@map("refunds")
+}
+
+model LedgerAccount {
+  id         String            @id @db.Uuid
+  merchantId String?           @map("merchant_id") @db.Uuid
+  mode       Mode
+  currency   String            @db.Char(3)
+  type       LedgerAccountType
+  /// Cached sum of the account's lines; merchant accounts only, changed only under a row lock.
+  balance    BigInt            @default(0)
+  createdAt  DateTime          @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime          @map("updated_at") @db.Timestamptz(6)
+
+  merchant Merchant?    @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  lines    LedgerLine[]
+
+  // NULLS NOT DISTINCT in the migration, so there is exactly one platform account per
+  // mode/currency/type.
+  @@unique([merchantId, mode, currency, type], map: "ux_ledger_accounts_key")
+  @@map("ledger_accounts")
+}
+
+model LedgerEntry {
+  id         String          @id @db.Uuid
+  kind       LedgerEntryKind
+  sourceId   String          @map("source_id") @db.Uuid
+  merchantId String?         @map("merchant_id") @db.Uuid
+  mode       Mode
+  currency   String          @db.Char(3)
+  createdAt  DateTime        @map("created_at") @db.Timestamptz(6)
+
+  lines LedgerLine[]
+
+  // Each source event is recorded once: posting it again fails instead of double counting.
+  @@unique([kind, sourceId], map: "ux_ledger_entries_kind_source")
+  @@index([merchantId, createdAt])
+  @@map("ledger_entries")
+}
+
+model LedgerLine {
+  id           String  @id @db.Uuid
+  entryId      String  @map("entry_id") @db.Uuid
+  accountId    String  @map("account_id") @db.Uuid
+  amount       BigInt
+  balanceAfter BigInt? @map("balance_after")
+
+  entry   LedgerEntry   @relation(fields: [entryId], references: [id], onDelete: Restrict)
+  account LedgerAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([accountId])
+  @@index([entryId])
+  @@map("ledger_lines")
+}
+
+model Settlement {
+  id           String   @id @db.Uuid
+  merchantId   String   @map("merchant_id") @db.Uuid
+  mode         Mode
+  currency     String   @db.Char(3)
+  amount       BigInt
+  paymentCount Int      @map("payment_count")
+  creditCount  Int      @map("credit_count")
+  debitCount   Int      @default(0) @map("debit_count")
+  createdAt    DateTime @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant               @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  payments Payment[]
+  credits  VirtualAccountCredit[]
+  debits   DirectDebit[]
+
+  @@index([merchantId, mode, createdAt])
+  @@map("settlements")
+}
+
+model TransferRecipient {
+  id            String    @id @db.Uuid
+  merchantId    String    @map("merchant_id") @db.Uuid
+  mode          Mode
+  currency      String    @db.Char(3)
+  bankCode      String    @map("bank_code") @db.VarChar(16)
+  bankName      String    @map("bank_name") @db.VarChar(200)
+  accountNumber String    @map("account_number") @db.Char(10)
+  accountName   String    @map("account_name") @db.VarChar(200)
+  createdAt     DateTime  @map("created_at") @db.Timestamptz(6)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  merchant  Merchant   @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  transfers Transfer[]
+
+  @@index([merchantId, mode])
+  @@map("transfer_recipients")
+}
+
+model Transfer {
+  id                 String         @id @db.Uuid
+  merchantId         String         @map("merchant_id") @db.Uuid
+  mode               Mode
+  recipientId        String         @map("recipient_id") @db.Uuid
+  amount             BigInt
+  fee                BigInt
+  currency           String         @db.Char(3)
+  reference          String         @db.VarChar(100)
+  reason             String?        @db.VarChar(200)
+  status             TransferStatus
+  idempotencyKey     String         @map("idempotency_key") @db.VarChar(255)
+  requestHash        String         @map("request_hash") @db.Char(64)
+  processorReference String?        @map("processor_reference") @db.VarChar(100)
+  failureReason      String?        @map("failure_reason") @db.VarChar(200)
+  createdAt          DateTime       @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime       @map("updated_at") @db.Timestamptz(6)
+  completedAt        DateTime?      @map("completed_at") @db.Timestamptz(6)
+
+  merchant  Merchant          @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  recipient TransferRecipient @relation(fields: [recipientId], references: [id], onDelete: Restrict)
+
+  @@unique([merchantId, mode, idempotencyKey], map: "ux_transfers_merchant_mode_idempotency_key")
+  @@unique([merchantId, mode, reference], map: "ux_transfers_merchant_mode_reference")
+  @@index([status, createdAt])
+  @@index([recipientId])
+  @@map("transfers")
+}
+
+model VirtualAccount {
+  id               String               @id @db.Uuid
+  merchantId       String               @map("merchant_id") @db.Uuid
+  mode             Mode
+  /// The merchant's own identifier for the customer. Unique per merchant and mode.
+  accountReference String               @map("account_reference") @db.VarChar(100)
+  customerName     String               @map("customer_name") @db.VarChar(100)
+  customerEmail    String?              @map("customer_email") @db.VarChar(320)
+  accountName      String               @map("account_name") @db.VarChar(100)
+  accountNumber    String               @unique(map: "ux_virtual_accounts_account_number") @map("account_number") @db.Char(10)
+  bankCode         String               @map("bank_code") @db.Char(3)
+  bankName         String               @map("bank_name") @db.VarChar(100)
+  currency         String               @db.Char(3)
+  metadata         Json?
+  status           VirtualAccountStatus
+  createdAt        DateTime             @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime             @map("updated_at") @db.Timestamptz(6)
+
+  merchant Merchant               @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  credits  VirtualAccountCredit[]
+
+  @@unique([merchantId, mode, accountReference], map: "ux_virtual_accounts_merchant_mode_reference")
+  @@index([merchantId, mode, createdAt])
+  @@map("virtual_accounts")
+}
+
+model VirtualAccountCredit {
+  id                  String   @id @db.Uuid
+  merchantId          String   @map("merchant_id") @db.Uuid
+  mode                Mode
+  virtualAccountId    String   @map("virtual_account_id") @db.Uuid
+  amount              BigInt
+  fee                 BigInt
+  currency            String   @db.Char(3)
+  /// The interbank session id: one transfer, credited once.
+  sessionId           String   @map("session_id") @db.VarChar(64)
+  senderName          String?  @map("sender_name") @db.VarChar(100)
+  senderAccountNumber String?  @map("sender_account_number") @db.VarChar(10)
+  senderBankName      String?  @map("sender_bank_name") @db.VarChar(100)
+  narration           String?  @db.VarChar(200)
+  receivedAt          DateTime @map("received_at") @db.Timestamptz(6)
+  settlementId        String?  @map("settlement_id") @db.Uuid
+
+  merchant       Merchant       @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  virtualAccount VirtualAccount @relation(fields: [virtualAccountId], references: [id], onDelete: Restrict)
+  settlement     Settlement?    @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+
+  @@unique([mode, sessionId], map: "ux_virtual_account_credits_mode_session")
+  @@index([virtualAccountId, receivedAt])
+  // Partial in the migration: WHERE settlement_id IS NULL.
+  @@index([merchantId, mode, currency, receivedAt], map: "ix_virtual_account_credits_unsettled")
+  @@index([settlementId])
+  @@map("virtual_account_credits")
+}
+
+/// A customer's authority for a merchant to debit their bank account. The account name comes
+/// from the bank's lookup, never from the merchant.
+model Mandate {
+  id                     String        @id @db.Uuid
+  merchantId             String        @map("merchant_id") @db.Uuid
+  mode                   Mode
+  /// What the customer's bank knows the mandate by. Unique across the platform.
+  code                   String        @unique(map: "ux_mandates_code") @db.VarChar(32)
+  reference              String        @db.VarChar(100)
+  idempotencyKey         String        @map("idempotency_key") @db.VarChar(255)
+  requestHash            String        @map("request_hash") @db.Char(64)
+  customerEmail          String        @map("customer_email") @db.VarChar(320)
+  accountName            String        @map("account_name") @db.VarChar(200)
+  bankCode               String        @map("bank_code") @db.VarChar(16)
+  bankName               String        @map("bank_name") @db.VarChar(200)
+  accountNumber          String        @map("account_number") @db.Char(10)
+  currency               String        @db.Char(3)
+  maxAmount              BigInt        @map("max_amount")
+  startsAt               DateTime      @map("starts_at") @db.Timestamptz(6)
+  endsAt                 DateTime?     @map("ends_at") @db.Timestamptz(6)
+  description            String?       @db.VarChar(200)
+  metadata               Json?
+  status                 MandateStatus
+  statusReason           String?       @map("status_reason") @db.VarChar(200)
+  authorizationExpiresAt DateTime      @map("authorization_expires_at") @db.Timestamptz(6)
+  authorizedAt           DateTime?     @map("authorized_at") @db.Timestamptz(6)
+  cancelledAt            DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+  /// merchant or customer.
+  cancelledBy            String?       @map("cancelled_by") @db.VarChar(16)
+  createdAt              DateTime      @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime      @map("updated_at") @db.Timestamptz(6)
+
+  merchant Merchant      @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  debits   DirectDebit[]
+
+  @@unique([merchantId, mode, idempotencyKey], map: "ux_mandates_merchant_mode_idempotency_key")
+  @@unique([merchantId, mode, reference], map: "ux_mandates_merchant_mode_reference")
+  @@index([merchantId, mode, createdAt])
+  // Partial in the migration: WHERE status = 'Pending'.
+  @@index([authorizationExpiresAt], map: "ix_mandates_awaiting_authorization")
+  @@map("mandates")
+}
+
+model DirectDebit {
+  id                 String            @id @db.Uuid
+  merchantId         String            @map("merchant_id") @db.Uuid
+  mode               Mode
+  mandateId          String            @map("mandate_id") @db.Uuid
+  amount             BigInt
+  fee                BigInt?
+  currency           String            @db.Char(3)
+  reference          String            @db.VarChar(100)
+  narration          String?           @db.VarChar(100)
+  status             DirectDebitStatus
+  idempotencyKey     String            @map("idempotency_key") @db.VarChar(255)
+  requestHash        String            @map("request_hash") @db.Char(64)
+  processorReference String?           @map("processor_reference") @db.VarChar(100)
+  failureCode        String?           @map("failure_code") @db.VarChar(64)
+  failureMessage     String?           @map("failure_message") @db.VarChar(500)
+  settlementId       String?           @map("settlement_id") @db.Uuid
+  createdAt          DateTime          @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime          @map("updated_at") @db.Timestamptz(6)
+  completedAt        DateTime?         @map("completed_at") @db.Timestamptz(6)
+
+  merchant   Merchant    @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  mandate    Mandate     @relation(fields: [mandateId], references: [id], onDelete: Restrict)
+  settlement Settlement? @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+
+  @@unique([merchantId, mode, idempotencyKey], map: "ux_direct_debits_merchant_mode_idempotency_key")
+  @@unique([merchantId, mode, reference], map: "ux_direct_debits_merchant_mode_reference")
+  @@index([merchantId, mode, createdAt])
+  @@index([mandateId, createdAt])
+  @@index([status, updatedAt])
+  // Partial in the migration: WHERE status = 'Pending'.
+  @@index([createdAt], map: "ix_direct_debits_pending")
+  // Partial in the migration: WHERE status = 'Succeeded' AND settlement_id IS NULL.
+  @@index([merchantId, mode, currency, completedAt], map: "ix_direct_debits_unsettled")
+  @@index([settlementId])
+  @@map("direct_debits")
+}
+
+/// Where a merchant receives events for one mode. The signing secret is stored recoverably
+/// because it is needed to sign every delivery.
+model WebhookEndpoint {
+  id                      String    @id @db.Uuid
+  merchantId              String    @map("merchant_id") @db.Uuid
+  mode                    Mode
+  url                     String    @db.VarChar(2048)
+  secret                  String    @db.VarChar(64)
+  previousSecret          String?   @map("previous_secret") @db.VarChar(64)
+  previousSecretExpiresAt DateTime? @map("previous_secret_expires_at") @db.Timestamptz(6)
+  createdAt               DateTime  @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime  @map("updated_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+
+  @@unique([merchantId, mode], map: "ux_webhook_endpoints_merchant_mode")
+  @@map("webhook_endpoints")
+}
+
+model WebhookEvent {
+  id         String   @id @db.Uuid
+  merchantId String   @map("merchant_id") @db.Uuid
+  mode       Mode
+  type       String   @db.VarChar(64)
+  /// The exact JSON body that is signed and sent. text, not jsonb: jsonb would reorder it.
+  payload    String   @db.Text
+  createdAt  DateTime @map("created_at") @db.Timestamptz(6)
+
+  merchant   Merchant          @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  deliveries WebhookDelivery[]
+
+  @@index([merchantId, mode, createdAt])
+  @@map("webhook_events")
+}
+
+/// One event's journey to one endpoint. No foreign key to the endpoint: deliveries are
+/// history and outlive a removed endpoint.
+model WebhookDelivery {
+  id             String         @id @db.Uuid
+  eventId        String         @map("event_id") @db.Uuid
+  merchantId     String         @map("merchant_id") @db.Uuid
+  endpointId     String         @map("endpoint_id") @db.Uuid
+  status         DeliveryStatus
+  attemptCount   Int            @map("attempt_count")
+  nextAttemptAt  DateTime       @map("next_attempt_at") @db.Timestamptz(6)
+  leaseToken     String?        @map("lease_token") @db.Uuid
+  leaseExpiresAt DateTime?      @map("lease_expires_at") @db.Timestamptz(6)
+  lastStatusCode Int?           @map("last_status_code")
+  lastError      String?        @map("last_error") @db.VarChar(500)
+  createdAt      DateTime       @map("created_at") @db.Timestamptz(6)
+  completedAt    DateTime?      @map("completed_at") @db.Timestamptz(6)
+
+  event    WebhookEvent     @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  attempts WebhookAttempt[]
+
+  @@index([eventId])
+  @@index([endpointId])
+  // Partial in the migration: WHERE status = 'Pending'.
+  @@index([nextAttemptAt], map: "ix_webhook_deliveries_due")
+  @@map("webhook_deliveries")
+}
+
+model WebhookAttempt {
+  id            String   @id @db.Uuid
+  deliveryId    String   @map("delivery_id") @db.Uuid
+  attemptNumber Int      @map("attempt_number")
+  url           String   @db.VarChar(2048)
+  startedAt     DateTime @map("started_at") @db.Timestamptz(6)
+  durationMs    Int      @map("duration_ms")
+  statusCode    Int?     @map("status_code")
+  error         String?  @db.VarChar(500)
+  responseBody  String?  @map("response_body") @db.VarChar(1024)
+
+  delivery WebhookDelivery @relation(fields: [deliveryId], references: [id], onDelete: Restrict)
+
+  @@index([deliveryId])
+  @@map("webhook_attempts")
+}
+
+/// Who did what, and with what result. No foreign keys: the audit trail must survive
+/// whatever happens to what it describes.
+model AuditLog {
+  id             String   @id @db.Uuid
+  merchantId     String?  @map("merchant_id") @db.Uuid
+  mode           Mode?
+  /// api_key, admin or anonymous.
+  actorType      String   @map("actor_type") @db.VarChar(16)
+  /// The API key's id for merchant requests. Never the key itself.
+  actorId        String?  @map("actor_id") @db.Uuid
+  method         String   @db.VarChar(8)
+  /// The route template, never the raw path: some paths carry credentials.
+  route          String   @db.VarChar(200)
+  statusCode     Int      @map("status_code")
+  requestBody    String?  @map("request_body") @db.VarChar(8000)
+  idempotencyKey String?  @map("idempotency_key") @db.VarChar(255)
+  ipAddress      String?  @map("ip_address") @db.VarChar(64)
+  correlationId  String   @map("correlation_id") @db.VarChar(64)
+  durationMs     Int      @map("duration_ms")
+  createdAt      DateTime @map("created_at") @db.Timestamptz(6)
+
+  @@index([merchantId, mode, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
